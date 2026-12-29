@@ -627,3 +627,29 @@ def test_find_etsy_shop_survives_private_listings_and_empty_shops():
             return {"data": [], "last_page": 1}
 
     assert cli.find_etsy_shop(Empty(), E(), 1) == {"products": 0, "published": 0}
+
+
+# ---------- cleanup must never take a live shirt down ----------
+
+def test_closing_a_copy_of_a_published_design_keeps_its_products(cfg):
+    listings, pf, _ = run_draft(cfg)
+    gh = FakeGH()
+    cli.cmd_file_issues(SimpleNamespace(), cfg, gh=gh)
+    gh.add_labels(1, ["approved", "published"])
+    gh.close(1)
+    dup = gh.create_issue(gh.issues[1]["title"], gh.issues[1]["body"], ["draft"])["number"]
+    gh.close(dup)
+    assert cli.cmd_cleanup(SimpleNamespace(issue=dup), cfg, gh=gh, pf=pf) == "published-copy" and not pf.deleted
+
+
+def test_cleanup_never_deletes_products_printify_shows_as_published(cfg):
+    listings, pf, _ = run_draft(cfg)
+    gh = FakeGH()
+    cli.cmd_file_issues(SimpleNamespace(), cfg, gh=gh)
+    pids = [p["product_id"] for p in parse_issue(gh.issues[2]["body"])["products"].values()]
+    live = pids[0]
+    pf.product = lambda shop, pid: {"external": {"id": "4400123"}} if pid == live else {}
+    gh.close(2)
+    assert cli.cmd_cleanup(SimpleNamespace(issue=2), cfg, gh=gh, pf=pf) == "deleted"
+    assert live not in pf.deleted and set(pids[1:]) <= set(pf.deleted)
+    assert "Kept 1" in gh.comments[-1][1]
