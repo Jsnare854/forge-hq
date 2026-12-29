@@ -124,6 +124,10 @@ def _shop_name(cfg, pf) -> str:
         return ""
 
 
+def _labels(issue: dict) -> set:
+    return {l["name"] if isinstance(l, dict) else l for l in issue.get("labels", [])}
+
+
 def _illustrator_on(cfg) -> bool:
     return bool(cfg.get("illustrator", {}).get("enabled", True))
 
@@ -536,6 +540,14 @@ def cmd_cleanup(args, cfg, gh=None, pf=None) -> str:
                 return "duplicate"  # another open issue still uses these Printify drafts
         except Exception:
             pass
+        try:
+            # A copy of an approved design shares its Printify products. Deleting them took the shop's only
+            # live shirt down in Sept 2026, so a published copy anywhere means hands off.
+            if any(_draft_id(i.get("body", "")) == did and "published" in _labels(i)
+                   for i in gh.list_issues("all", label="published") if i["number"] != n):
+                return "published-copy"
+        except Exception:
+            pass
     pids = [p.get("product_id") for p in (listing.get("products") or {}).values() if p.get("product_id")]
     if not pids and listing.get("product_id"):
         pids = [listing["product_id"]]
@@ -543,15 +555,25 @@ def cmd_cleanup(args, cfg, gh=None, pf=None) -> str:
         return "nothing"
     pf = pf or Printify(secret("PRINTIFY_API_TOKEN"))
     shop = pick_shop(pf.shops(), cfg["printify"].get("shop_id"))
-    gone = 0
+    gone = kept = 0
     for pid in pids:
+        try:
+            prod = pf.product(shop["id"], pid) or {}
+            ext = prod.get("external") or {}
+            if ext.get("id") or ext.get("handle") or prod.get("is_locked"):
+                print(f"Kept {pid}: Printify shows it as published or publishing.")
+                kept += 1
+                continue
+        except Exception:
+            pass  # gone or unreadable: the delete below reports it
         try:
             pf.delete_product(shop["id"], pid)
             gone += 1
         except Exception as e:
             print(f"Delete failed for {pid} (may already be gone): {e}")
-    gh.comment(n, f"🗑️ Rejected. {gone} unpublished Printify draft{'s' if gone != 1 else ''} deleted.")
-    return "deleted" if gone else "failed"
+    note = f" Kept {kept} that Printify shows as published." if kept else ""
+    gh.comment(n, f"🗑️ Rejected. {gone} unpublished Printify draft{'s' if gone != 1 else ''} deleted.{note}")
+    return "deleted" if gone else ("kept-published" if kept else "failed")
 
 
 # ---------------- weekly report ----------------
