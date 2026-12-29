@@ -168,7 +168,14 @@ class FakePF:
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "DRAFTS", tmp_path / "drafts")
     monkeypatch.setattr(cli, "PENDING", tmp_path / "drafts" / "pending.json")
-    return load_config()
+    c = load_config()
+    # The tests exercise the full crew: all 4 products, the original batch size and the illustrator,
+    # whatever the live config.yaml has switched off.
+    c["drafting"].update(niches_per_run=4, designs_per_niche=2, max_drafts_per_run=10)
+    c["illustrator"].update(enabled=True, require_art=True)
+    for p in c.get("products") or []:
+        p["enabled"] = True
+    return c
 
 
 def approve_review(prev, text, niche):
@@ -556,3 +563,67 @@ def test_wordy_slogans_are_rejected():
                 {"niche": "n", **SPEC, "lines": ["Signed Sealed", "Retired"], "title": "t", "tags": TAGS, "description": "d"}]
     out = designer([{"niche": "n"}], 2, "m", {"min_price": 24.99, "max_price": 32.99}, True, ask)
     assert [l["spec"]["lines"][0]["text"] for l in out] == ["Signed Sealed"]
+
+
+# ---------- illustrator switch + finding the real Etsy shop ----------
+
+def test_illustrator_switched_off_ignores_the_key(cfg, monkeypatch):
+    monkeypatch.setenv("IDEOGRAM_API_KEY", "would-fail-if-used")
+    cfg["illustrator"]["enabled"] = False
+    assert cli._illustrator(cfg) is False
+
+
+def test_illustrator_off_drafts_typography_instead_of_stalling(cfg, monkeypatch):
+    monkeypatch.setenv("IDEOGRAM_API_KEY", "would-fail-if-used")
+    cfg["illustrator"].update(enabled=False, require_art=False)
+    out = cli.cmd_draft(SimpleNamespace(seed="x"), cfg, ask=fake_ask, etsy=FakeEtsy(), review_fn=approve_review, pf=FakePF())
+    assert out and all(l["mode"] == "type" for l in out)
+
+
+def test_illustrator_off_with_require_art_explains_the_setting(cfg, monkeypatch):
+    gh = FakeGH()
+    gh.log = []
+    gh.crew_log = lambda t: gh.log.append(t)
+    cfg["illustrator"].update(enabled=False, require_art=True)
+    out = cli.cmd_draft(SimpleNamespace(seed="x"), cfg, ask=fake_ask, etsy=FakeEtsy(), review_fn=approve_review, pf=FakePF(), gh=gh)
+    assert out == [] and "illustrator.enabled" in gh.log[-1]
+
+
+def test_find_etsy_shop_reads_the_published_listing():
+    class PF:
+        def products(self, shop_id, page=1, limit=50):
+            return {"data": [{"title": "Draft tee", "external": {}},
+                             {"title": "Swim Mom Tee", "external": {"id": "4400123", "handle": "https://www.etsy.com/listing/4400123/swim-mom"}}],
+                    "current_page": 1, "last_page": 1}
+
+    class E:
+        def listing(self, lid):
+            assert lid == "4400123"
+            return {"state": "active", "shop_id": 77}
+
+        def shop(self, sid):
+            assert sid == 77
+            return {"shop_name": "SunCoastTees", "url": "https://www.etsy.com/shop/SunCoastTees", "listing_active_count": 1, "transaction_sold_count": 0}
+
+    f = cli.find_etsy_shop(PF(), E(), 1)
+    assert f["products"] == 2 and f["published"] == 1
+    assert f["shop_name"] == "SunCoastTees" and f["listing_state"] == "active" and f["listing_url"].endswith("swim-mom")
+
+
+def test_find_etsy_shop_survives_private_listings_and_empty_shops():
+    class PF:
+        def products(self, shop_id, page=1, limit=50):
+            return {"data": [{"title": "Tee", "external": {"handle": "https://www.etsy.com/listing/555/x"}}], "last_page": 1}
+
+    class E:
+        def listing(self, lid):
+            raise RuntimeError("404 Not Found")
+
+    f = cli.find_etsy_shop(PF(), E(), 1)
+    assert f["listing_id"] == "555" and "404" in f["error"] and "shop_name" not in f
+
+    class Empty:
+        def products(self, shop_id, page=1, limit=50):
+            return {"data": [], "last_page": 1}
+
+    assert cli.find_etsy_shop(Empty(), E(), 1) == {"products": 0, "published": 0}

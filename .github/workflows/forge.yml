@@ -2,9 +2,8 @@ name: Forge HQ
 
 on:
   schedule:
-    - cron: "7 11 * * *"    # drafts ~7am Eastern
-    - cron: "7 19 * * *"    # drafts ~3pm Eastern
-    - cron: "17 12 * * 1"   # weekly shop report, Monday ~8am Eastern
+    - cron: "7 11 * * *"    # drafts once a day, ~6-7am Eastern
+    - cron: "17 12 * * 1"   # weekly shop report + keep-alive commit, Monday ~7-8am Eastern
   issues:
     types: [labeled, closed]
   workflow_dispatch:
@@ -120,6 +119,18 @@ jobs:
           ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
           PRINTIFY_API_TOKEN: ${{ secrets.PRINTIFY_API_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
+      # GitHub turns off scheduled workflows in public repos after 60 days with no repository activity
+      # (that is what stopped the crew on Dec 21, 2026). One small commit a week keeps it switched on.
+      - if: always()
+        run: |
+          date -u +%FT%TZ > drafts/heartbeat.txt
+          git config user.name "forge-hq bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add drafts/heartbeat.txt
+          git diff --cached --quiet && exit 0
+          git commit -m "Weekly heartbeat $(date -u +%F)"
+          git pull --rebase
+          git push
 
   cleanup:
     if: github.event_name == 'issues' && github.event.action == 'closed'
