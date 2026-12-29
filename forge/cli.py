@@ -124,6 +124,24 @@ def _shop_name(cfg, pf) -> str:
         return ""
 
 
+SECRETS_PATH = "Settings → Secrets and variables → Actions"
+
+
+def claude_problem(e: Exception) -> str:
+    """Plain-English fix for Claude API errors that stop every run (bad key, no credits, retired model); '' otherwise."""
+    if "anthropic" not in type(e).__module__:
+        return ""
+    status, text = getattr(e, "status_code", None), str(e).lower()
+    if status in (401, 403):
+        return (f"Anthropic rejected ANTHROPIC_API_KEY ({status}). Make a new key at console.anthropic.com → API Keys, "
+                f"then paste it into the ANTHROPIC_API_KEY secret on GitHub ({SECRETS_PATH}).")
+    if status == 400 and "credit balance" in text:
+        return "the Anthropic account is out of credits. Add credits at console.anthropic.com → Billing."
+    if status == 404 and "model" in text:
+        return "the Claude model in config.yaml (`model`) isn't available to this key. Change it to a current model."
+    return ""
+
+
 def _labels(issue: dict) -> set:
     return {l["name"] if isinstance(l, dict) else l for l in issue.get("labels", [])}
 
@@ -235,7 +253,16 @@ def cmd_draft(args, cfg, ask=None, etsy=None, ideogram=None, review_fn=None, pf=
         pf = Printify(tok) if tok else False
     perf = shop_performance(etsy or None, _shop_name(cfg, pf)) if etsy else None
     kw = {"ask": ask} if ask else {}
-    briefs, listings, report = run_pipeline(seed, cfg, etsy=etsy or None, perf_text=perf_compact(perf), history=hist, **kw)
+    try:
+        briefs, listings, report = run_pipeline(seed, cfg, etsy=etsy or None, perf_text=perf_compact(perf), history=hist, **kw)
+    except Exception as e:
+        hint = claude_problem(e)
+        if not hint:
+            raise
+        msg = f"🛑 Stopped before drafting: {hint}"
+        summary(msg)
+        crew_log(msg, gh)
+        raise SystemExit(1)
 
     profs = profiles(cfg)
     cats = {}
@@ -673,7 +700,22 @@ def cmd_check(args, cfg, pf=None, etsy=None):
                 summary("⚠️ No Printify product shows as published to Etsy, so the shop can't be identified from here.")
         except Exception as e:
             summary(f"\n⚠️ Couldn't look up your Etsy shop: {e}")
-    summary("\n✅ Claude API key is set." if secret("ANTHROPIC_API_KEY", required=False) else "\n❌ ANTHROPIC_API_KEY is missing. The agents can't run without it.")
+    akey = secret("ANTHROPIC_API_KEY", required=False)
+    if not akey:
+        ok = False
+        summary("\n❌ ANTHROPIC_API_KEY is missing. The agents can't run without it.")
+    else:
+        try:
+            import anthropic
+            anthropic.Anthropic(api_key=akey).models.retrieve(cfg["model"])  # free: no tokens used
+            summary(f"\n✅ Claude API key works, and the model `{cfg['model']}` is available.")
+        except Exception as e:
+            hint = claude_problem(e)
+            if hint:
+                ok = False
+                summary(f"\n❌ Claude: {hint}")
+            else:
+                summary(f"\n⚠️ Couldn't confirm the Claude API key: {e}")
     if not _illustrator_on(cfg):
         summary("\nℹ️ Illustrator is off in config.yaml (illustrator.enabled: false): designs are typography-only, with no Ideogram cost.")
     else:
