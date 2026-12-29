@@ -653,3 +653,34 @@ def test_cleanup_never_deletes_products_printify_shows_as_published(cfg):
     assert cli.cmd_cleanup(SimpleNamespace(issue=2), cfg, gh=gh, pf=pf) == "deleted"
     assert live not in pf.deleted and set(pids[1:]) <= set(pf.deleted)
     assert "Kept 1" in gh.comments[-1][1]
+
+
+# ---------- Claude API problems get a plain-English fix ----------
+
+def _anthropic_error(status, text):
+    # Shaped like the SDK's APIStatusError (module "anthropic", .status_code) without depending on its HTTP library.
+    err = type("APIStatusError", (Exception,), {"__module__": "anthropic"})(text)
+    err.status_code = status
+    return err
+
+
+def test_claude_problems_get_plain_english_fixes():
+    assert "console.anthropic.com" in cli.claude_problem(_anthropic_error(401, "invalid x-api-key"))
+    assert "out of credits" in cli.claude_problem(_anthropic_error(400, "Your credit balance is too low"))
+    assert "model" in cli.claude_problem(_anthropic_error(404, "model: claude-old"))
+    assert cli.claude_problem(_anthropic_error(529, "overloaded")) == ""
+    assert cli.claude_problem(ValueError("boom")) == ""
+
+
+def test_bad_claude_key_stops_the_run_with_a_clear_crew_log(cfg):
+    gh = FakeGH()
+    gh.log = []
+    gh.crew_log = lambda t: gh.log.append(t)
+
+    def bad_ask(prompt, model, max_tokens=0):
+        raise _anthropic_error(401, "invalid x-api-key")
+
+    with pytest.raises(SystemExit):
+        cli.cmd_draft(SimpleNamespace(seed="x"), cfg, ask=bad_ask, etsy=FakeEtsy(), ideogram=FakeIdeogram(),
+                      review_fn=approve_review, pf=FakePF(), gh=gh)
+    assert "ANTHROPIC_API_KEY" in gh.log[-1] and "console.anthropic.com" in gh.log[-1]
