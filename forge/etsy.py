@@ -55,6 +55,13 @@ class Etsy:
     def shop_listings(self, shop_id, limit: int = 100) -> list[dict]:
         return self._get(f"{BASE}/shops/{shop_id}/listings/active", {"limit": limit}).get("results") or []
 
+    def listing(self, listing_id) -> dict:
+        """One public listing (active listings only; drafts and inactive listings return an error)."""
+        return self._get(f"{BASE}/listings/{listing_id}", {})
+
+    def shop(self, shop_id) -> dict:
+        return self._get(f"{BASE}/shops/{shop_id}", {})
+
     def search_stats(self, phrase: str, limit: int = 25) -> dict:
         r = self.http.get(
             API,

@@ -47,6 +47,10 @@ class Printify:
         out = self._req("GET", f"/catalog/blueprints/{blueprint_id}/print_providers/{provider_id}/variants.json")
         return out.get("variants", out) if isinstance(out, dict) else out
 
+    def products(self, shop_id, page: int = 1, limit: int = 50) -> dict:
+        """One page of the shop's products: {"data": [...], "current_page": n, "last_page": n}."""
+        return self._req("GET", f"/shops/{shop_id}/products.json", params={"page": page, "limit": limit})
+
     # ---- writes
     def upload_png(self, file_name: str, data: bytes) -> str:
         data, w, h = trim_png(data)

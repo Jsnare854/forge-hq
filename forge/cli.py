@@ -124,12 +124,66 @@ def _shop_name(cfg, pf) -> str:
         return ""
 
 
+def _illustrator_on(cfg) -> bool:
+    return bool(cfg.get("illustrator", {}).get("enabled", True))
+
+
+def _illustrator(cfg):
+    """The Ideogram client, or False when the illustrator is off: illustrator.enabled is false, or no IDEOGRAM_API_KEY."""
+    if not _illustrator_on(cfg):
+        return False
+    key = secret("IDEOGRAM_API_KEY", required=False)
+    if not key:
+        return False
+    from .illustrator import Ideogram
+    return Ideogram(key)
+
+
+def find_etsy_shop(pf, etsy, shop_id, max_pages: int = 20) -> dict:
+    """Find the real Etsy shop through a product Printify has already published there.
+
+    The Printify store title (e.g. "My new store") is not the Etsy shop name, so guessing from it can read
+    someone else's shop. A published product carries its Etsy listing ID, and the listing names its shop.
+    Returns what could be read: products, published, listing_id, listing_url, listing_state, shop_name, ..."""
+    found = {"products": 0, "published": 0}
+    first = None
+    for page in range(1, max_pages + 1):
+        data = pf.products(shop_id, page=page, limit=50) or {}
+        items = data.get("data") or []
+        found["products"] += len(items)
+        for p in items:
+            ext = p.get("external") or {}
+            lid = str(ext.get("id") or "")
+            if not lid.isdigit():
+                m = re.search(r"/listing/(\d+)", str(ext.get("handle") or ""))
+                lid = m.group(1) if m else ""
+            if lid:
+                found["published"] += 1
+                first = first or (lid, ext.get("handle"), p.get("title"))
+        if not items or page >= int(data.get("last_page") or 1):
+            break
+    if not first:
+        return found
+    lid, handle, title = first
+    found.update(listing_id=lid, listing_title=title,
+                 listing_url=handle if str(handle or "").startswith("http") else f"https://www.etsy.com/listing/{lid}")
+    try:
+        listing = etsy.listing(lid)
+        found["listing_state"] = listing.get("state")
+        if listing.get("shop_id"):
+            shop = etsy.shop(listing["shop_id"])
+            found.update(shop_name=shop.get("shop_name"), shop_url=shop.get("url"),
+                         active_listings=shop.get("listing_active_count"), sales=shop.get("transaction_sold_count"))
+    except Exception as e:
+        found["error"] = str(e)[:200]
+    return found
+
+
 def cmd_draft(args, cfg, ask=None, etsy=None, ideogram=None, review_fn=None, pf=None, gh=None) -> list[dict]:
     from .agents import run_pipeline
     from .performance import compact as perf_compact, shop_performance
     from .artdirector import review
     from .etsy import Etsy
-    from .illustrator import Ideogram
     from .printify import Printify, create_draft, mockup_urls, resolve_catalog
     from .products import adapt, profiles
 
@@ -157,13 +211,16 @@ def cmd_draft(args, cfg, ask=None, etsy=None, ideogram=None, review_fn=None, pf=
         key = secret("ETSY_API_KEY", required=False)
         etsy = Etsy(key) if key else False
     if ideogram is None:
-        key = secret("IDEOGRAM_API_KEY", required=False)
-        ideogram = Ideogram(key) if key else False
+        ideogram = _illustrator(cfg)
     cfg["drafting"]["illustrated"] = bool(ideogram)
     if not ideogram and cfg.get("illustrator", {}).get("require_art", True):
-        msg = ("🛑 Not drafting: the illustrator is off because IDEOGRAM_API_KEY isn't reaching the crew. "
-               "Check the secret exists (Settings → Secrets → Actions) and that forge.yml passes it to the draft job. "
-               "No plain-text designs get filed while require_art is on.")
+        if not _illustrator_on(cfg):
+            msg = ("🛑 Not drafting: illustrator.enabled is false in config.yaml while require_art is on. "
+                   "Set require_art to false for typography-only designs, or turn the illustrator back on.")
+        else:
+            msg = ("🛑 Not drafting: the illustrator is off because IDEOGRAM_API_KEY isn't reaching the crew. "
+                   "Check the secret exists (Settings → Secrets → Actions) and that forge.yml passes it to the draft job. "
+                   "No plain-text designs get filed while require_art is on.")
         summary(msg)
         crew_log(msg, gh)
         return []
@@ -249,7 +306,7 @@ def cmd_draft(args, cfg, ask=None, etsy=None, ideogram=None, review_fn=None, pf=
     PENDING.write_text(json.dumps(pending, indent=2))
     hist.save()
 
-    summary(f"## Forge HQ draft run\n**Seed:** {seed}  ·  **Live Etsy data:** {'yes' if etsy else 'no'}  ·  **Illustrator:** {'on' if ideogram else 'off (add IDEOGRAM_API_KEY)'}\n")
+    summary(f"## Forge HQ draft run\n**Seed:** {seed}  ·  **Live Etsy data:** {'yes' if etsy else 'no'}  ·  **Illustrator:** {'on' if ideogram else ('off in config.yaml (typography-only)' if not _illustrator_on(cfg) else 'off (add IDEOGRAM_API_KEY)')}\n")
     if report:
         summary("### Trend Radar\n| Search | Active listings | New with traction | Median price |\n|---|---|---|---|")
         for r in report:
@@ -535,6 +592,7 @@ def cmd_check(args, cfg, pf=None, etsy=None):
     pcfg = cfg["printify"]
     summary("## Forge HQ setup check\n")
     ok = True
+    shop = None
     try:
         pf = pf or Printify(secret("PRINTIFY_API_TOKEN"))
         shops = pf.shops()
@@ -577,8 +635,27 @@ def cmd_check(args, cfg, pf=None, etsy=None):
             summary(f"\n⚠️ Etsy API key is set but the test search failed: {e}")
     else:
         summary("\n⚠️ No ETSY_API_KEY. The Trend Radar is off; drafts use Claude's judgment only.")
+    if shop and (key or etsy):
+        try:
+            f = find_etsy_shop(pf, etsy or Etsy(key), shop["id"])
+            summary(f"\n**Your Etsy shop**\n\nPrintify products: {f['products']} · published to Etsy: {f['published']}")
+            if f.get("shop_name"):
+                summary(f"✅ Etsy shop: **{f['shop_name']}** ({f.get('shop_url')}) · {f.get('active_listings')} active listings · {f.get('sales')} sales")
+                if (cfg["drafting"].get("etsy_shop_name") or "").strip().lower() != str(f["shop_name"]).lower():
+                    summary(f'➡️ Set `etsy_shop_name: "{f["shop_name"]}"` in config.yaml so the weekly report and learning loop read this shop.')
+            if f.get("listing_id"):
+                summary(f"Published listing: {f.get('listing_url')} (state: {f.get('listing_state') or 'unknown'})")
+            if f.get("error"):
+                summary(f"⚠️ Couldn't read that listing from Etsy ({f['error']}). Draft and inactive listings aren't public.")
+            if not f.get("published"):
+                summary("⚠️ No Printify product shows as published to Etsy, so the shop can't be identified from here.")
+        except Exception as e:
+            summary(f"\n⚠️ Couldn't look up your Etsy shop: {e}")
     summary("\n✅ Claude API key is set." if secret("ANTHROPIC_API_KEY", required=False) else "\n❌ ANTHROPIC_API_KEY is missing. The agents can't run without it.")
-    summary("\n✅ Ideogram key is set: illustrated designs are on." if secret("IDEOGRAM_API_KEY", required=False) else "\n⚠️ No IDEOGRAM_API_KEY. Designs will be typography-only until you add it.")
+    if not _illustrator_on(cfg):
+        summary("\nℹ️ Illustrator is off in config.yaml (illustrator.enabled: false): designs are typography-only, with no Ideogram cost.")
+    else:
+        summary("\n✅ Ideogram key is set: illustrated designs are on." if secret("IDEOGRAM_API_KEY", required=False) else "\n⚠️ No IDEOGRAM_API_KEY. Designs will be typography-only until you add it.")
     return 0 if ok else 1
 
 
